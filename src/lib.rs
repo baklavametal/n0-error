@@ -22,8 +22,10 @@
 //!   The `AnyError` type is generally recommended for applications or tests,
 //!   whereas libraries should use concrete errors with the macro.
 //!
-//! * There are result extensions to convert `StackError`s or `std::error::Error`s
-//!   to `AnyError` while providing additional context.
+//! * Result extensions can convert `StackError`s or `std::error::Error`s to
+//!   [`AnyError`] while providing additional context. Enums opting into
+//!   `context_selectors` also get typed `.ctx` and lazy `.with_ctx` methods that
+//!   construct the enum directly and preserve the original source chain.
 //!
 //! * While all errors using the derive macro from this crate have a `From`
 //!   implementation for `AnyError`, regular std errors do not. Unfortunately, a

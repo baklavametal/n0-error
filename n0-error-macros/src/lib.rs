@@ -17,8 +17,11 @@ use syn::{
 ///   - It the item is a unit, it will be altered to named fields, and the field
 ///     will be added with name `meta`
 /// * **`derive`** will add `#[derive(StackError)]`. See the docs for the [`StackError`] for details.
-/// * The item-level options of [`StackError`] derive macro (namely `from_sources` and `std_sources`)
-///   can be set `stack_error` as well. They will be expanded to an `#[error]` attribute on the item.
+/// * **`context_selectors`** enables typed `.ctx` / `.with_ctx` selectors for named enum variants
+///   with source fields.
+/// * The item-level options of [`StackError`] derive macro (namely `from_sources`, `std_sources`,
+///   and `context_selectors`) can be set `stack_error` as well. They will be expanded to an
+///   `#[error]` attribute on the item.
 ///   See the documentation for [`StackError`] for details.
 ///
 /// This is an attribute macro because it *modifies* its item by adding the `meta` field,
@@ -94,6 +97,7 @@ fn modify_attrs(args: &StackErrAttrArgs, attrs: &mut Vec<Attribute>) -> Result<(
     let error_args: Vec<_> = [
         args.from_sources.then(|| quote!(from_sources)),
         args.std_sources.then(|| quote!(std_sources)),
+        args.context_selectors.then(|| quote!(context_selectors)),
     ]
     .into_iter()
     .flatten()
@@ -144,6 +148,9 @@ fn add_meta_field(fields: &mut Fields) {
 /// * on enums:
 ///   - `#[error(from_sources)]`: Creates `From` impls for the `source` types of all variants. Will fail to compile if multiple sources have the same type.
 ///   - `#[error(std_sources)]`: Defaults all sources to be std errors instead of stack errors.
+///   - `#[error(context_selectors)]`: Generates typed context selectors for named variants with
+///     source fields. A variant `Read` gets a `ReadContext` selector; source-less and tuple variants
+///     are ignored. The selector contains the variant's non-source, non-meta fields.
 /// * on structs and enum variants:
 ///   - `#[error("format {field}: {}", a + b)]`: Sets the display formatting. You can refer to named fields by their names, and to tuple fields by `_0`, `_1` etc.
 ///   - `#[error(transparent)]`: Directly forwards the display implementation to the error source, and omits the outer error in the source chain when reporting errors.
@@ -157,8 +164,10 @@ fn add_meta_field(fields: &mut Fields) {
 ///   - `#[error(meta)]: Sets a field as the `meta` field for this error or variant. Must have type [`::n0_error::Error`]
 ///
 /// If the type or an enum variant has `#[deprecated]` or `#[allow(deprecated)]`,
-/// the generated impls allow deprecation warnings. Otherwise the lint is left
-/// unchanged, including in user-provided formatting expressions.
+/// the generated impls allow deprecation warnings. Generated context selectors
+/// inherit variant-level deprecation, falling back to enum-level deprecation when
+/// the variant has no deprecation attribute, so using them retains the lint.
+/// Otherwise the lint is left unchanged, including in user-provided formatting expressions.
 ///
 /// [`Display`]: std::fmt::Display
 /// [`Debug`]: std::fmt::Debug
@@ -176,7 +185,11 @@ fn derive_error_inner(input: DeriveInput) -> Result<proc_macro2::TokenStream, sy
     let allow_deprecated = allows_deprecated(&input.attrs)
         || matches!(&input.data, syn::Data::Enum(item)
             if item.variants.iter().any(|v| allows_deprecated(&v.attrs)));
-    let impls = match &input.data {
+    let item_deprecated = input
+        .attrs
+        .iter()
+        .find(|attr| attr.path().is_ident("deprecated"));
+    let (impls, selector_types) = match &input.data {
         syn::Data::Enum(item) => {
             let args = EnumAttrArgs::from_attributes(&input.attrs)?;
             let infos = item
@@ -187,27 +200,50 @@ fn derive_error_inner(input: DeriveInput) -> Result<proc_macro2::TokenStream, sy
                     VariantInfo::parse(ident, &v.fields, &v.attrs, &args)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(generate_enum_impls(&input.ident, &input.generics, infos))
+            let (selector_types, selector_impls) = if args.context_selectors {
+                generate_context_selectors(
+                    &input.vis,
+                    &input.ident,
+                    &input.generics,
+                    item_deprecated,
+                    &infos,
+                )
+            } else {
+                (Default::default(), Default::default())
+            };
+            Ok((
+                {
+                    let enum_impls = generate_enum_impls(&input.ident, &input.generics, infos);
+                    quote! { #selector_impls #enum_impls }
+                },
+                selector_types,
+            ))
         }
         syn::Data::Struct(item) => {
             let ident = VariantIdent::Struct(&input.ident);
             let info = VariantInfo::parse(ident, &item.fields, &input.attrs, &Default::default())?;
-            Ok(generate_struct_impl(&input.ident, &input.generics, info))
+            Ok((
+                generate_struct_impl(&input.ident, &input.generics, info),
+                Default::default(),
+            ))
         }
         _ => Err(err(
             &input,
             "#[derive(StackError)] only supports enums or structs",
         )),
     }?;
-    if allow_deprecated {
-        // Scope the allowance to the generated impls, not the user's item or uses.
-        Ok(quote! {
+    let impls = if allow_deprecated {
+        // Scope the allowance to generated impls, not the user's item or uses.
+        quote! {
             #[allow(deprecated)]
             const _: () = { #impls };
-        })
+        }
     } else {
-        Ok(impls)
-    }
+        impls
+    };
+    // Selector types must be declared at item scope so users can name them, even when the
+    // implementation references a deprecated enum variant.
+    Ok(quote! { #selector_types #impls })
 }
 
 /// Follow Serde: propagate deprecation and explicit allowances on the input.
@@ -260,6 +296,7 @@ struct StackErrAttrArgs {
     derive: bool,
     from_sources: bool,
     std_sources: bool,
+    context_selectors: bool,
 }
 
 impl syn::parse::Parse for StackErrAttrArgs {
@@ -272,6 +309,7 @@ impl syn::parse::Parse for StackErrAttrArgs {
                 "derive" => out.derive = true,
                 "from_sources" => out.from_sources = true,
                 "std_sources" => out.std_sources = true,
+                "context_selectors" => out.context_selectors = true,
                 other => Err(err(
                     ident,
                     format!("unknown stack_error option `{}`", other),
@@ -289,6 +327,7 @@ impl syn::parse::Parse for StackErrAttrArgs {
 struct EnumAttrArgs {
     from_sources: bool,
     std_sources: bool,
+    context_selectors: bool,
 }
 
 impl EnumAttrArgs {
@@ -298,9 +337,10 @@ impl EnumAttrArgs {
             match ident.to_string().as_str() {
                 "from_sources" => out.from_sources = true,
                 "std_sources" => out.std_sources = true,
+                "context_selectors" => out.context_selectors = true,
                 _ => Err(err(
                     ident,
-                    "Invalid argument for the `error` attribute on fields",
+                    "Invalid argument for the `error` attribute on the enum",
                 ))?,
             }
         }
@@ -382,6 +422,7 @@ struct VariantInfo<'a> {
     from: Option<FieldInfo<'a>>,
     /// The meta field if present.
     meta: Option<FieldInfo<'a>>,
+    deprecated: Option<Attribute>,
 }
 
 impl<'a> VariantInfo<'a> {
@@ -461,6 +502,10 @@ impl<'a> VariantInfo<'a> {
             display,
             from: from_field.cloned(),
             meta: meta_field,
+            deprecated: attrs
+                .iter()
+                .find(|attr| attr.path().is_ident("deprecated"))
+                .cloned(),
             source,
             fields,
         })
@@ -604,6 +649,114 @@ impl<'a> FieldIdent<'a> {
             FieldIdent::Unnamed(_) => quote!(#expr),
         }
     }
+}
+
+fn generate_context_selectors(
+    visibility: &syn::Visibility,
+    enum_ident: &Ident,
+    generics: &syn::Generics,
+    item_deprecated: Option<&Attribute>,
+    variants: &[VariantInfo<'_>],
+) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
+    let selectors = variants.iter().filter_map(|variant| {
+        if variant.kind != Kind::Named {
+            return None;
+        }
+        let source = variant.source.as_ref()?;
+        let variant_name = variant.ident.inner();
+        let selector_name = variant_name.to_string();
+        let selector_name = selector_name.trim_start_matches("r#");
+        let selector_ident = Ident::new(&format!("{selector_name}Context"), variant_name.span());
+        let context_fields: Vec<_> = variant
+            .fields
+            .iter()
+            .filter(|field| !field.is_meta() && field.ident != source.field.ident)
+            .collect();
+
+        let field_type_idents: Vec<_> = context_fields
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                Ident::new(&format!("__N0ErrorContextField{index}"), Span::mixed_site())
+            })
+            .collect();
+        let selector_field_idents = context_fields.iter().map(|field| field.ident.as_ident());
+        let selector_fields = selector_field_idents
+            .clone()
+            .zip(field_type_idents.iter())
+            .map(|(field, ty)| {
+                let doc = format!("Context value for `{field}`.");
+                quote! { #[doc = #doc] pub #field: #ty }
+            });
+        let selector_doc = format!(
+            "Typed context selector for `{}::{}`.",
+            enum_ident, variant_name
+        );
+        let deprecated = variant
+            .deprecated
+            .as_ref()
+            .or(item_deprecated)
+            .cloned()
+            .into_iter();
+        let selector_type = if field_type_idents.is_empty() {
+            quote! { #(#deprecated)* #visibility struct #selector_ident; }
+        } else {
+            quote! {
+                #[doc = #selector_doc]
+                #(#deprecated)*
+                #visibility struct #selector_ident <#(#field_type_idents),*> {
+                    #(#selector_fields,)*
+                }
+            }
+        };
+        let selector_type = if field_type_idents.is_empty() {
+            quote! {
+                #[doc = #selector_doc]
+                #selector_type
+            }
+        } else {
+            selector_type
+        };
+
+        let (impl_generics, _, where_clause) = generics.split_for_impl();
+        let (_, enum_ty_generics, _) = generics.split_for_impl();
+        let context_field_types = context_fields.iter().map(|field| &field.field.ty);
+        let selector_ty = if context_fields.is_empty() {
+            quote!(#selector_ident)
+        } else {
+            quote!(#selector_ident <#(#context_field_types),*>)
+        };
+        let source_ty = &source.field.field.ty;
+        let context_initializers = context_fields.iter().map(|field| {
+            let ident = field.ident.as_ident();
+            field.ident.init(quote!(self.#ident))
+        });
+        let meta_initializer = variant
+            .meta
+            .as_ref()
+            .map(|field| field.ident.init(quote!(::n0_error::Meta::new())));
+        let initializers = std::iter::once(source.field.ident.init(quote!(source)))
+            .chain(context_initializers)
+            .chain(meta_initializer);
+        let construct = quote! {
+            #enum_ident::#variant_name { #(#initializers),* }
+        };
+        let impl_block = quote! {
+            impl #impl_generics ::n0_error::ContextSelector<
+                #source_ty,
+                #enum_ident #enum_ty_generics
+            > for #selector_ty #where_clause {
+                #[track_caller]
+                fn build(self, source: #source_ty) -> #enum_ident #enum_ty_generics {
+                    #construct
+                }
+            }
+        };
+        Some((selector_type, impl_block))
+    });
+
+    let (types, impls): (Vec<_>, Vec<_>) = selectors.unzip();
+    (quote! { #(#types)* }, quote! { #(#impls)* })
 }
 
 fn generate_enum_impls(

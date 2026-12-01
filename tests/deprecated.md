@@ -29,3 +29,53 @@ enum Error {
 
 let _ = Error::Old;
 ```
+
+Typed selectors for deprecated variants remain deprecated at the call site.
+
+```compile_fail
+#![deny(deprecated)]
+use n0_error::{CtxResultExt, stack_error};
+
+#[stack_error(derive, context_selectors)]
+enum Error {
+    #[deprecated]
+    Old {
+        #[error(std_err)]
+        source: std::io::Error,
+    },
+}
+
+let _: Result<(), Error> = Err(std::io::Error::other("old")).ctx(OldContext);
+```
+
+Selectors also inherit deprecation from their enum, while preserving the deprecation at the type use.
+
+```compile_fail
+#![deny(deprecated)]
+use n0_error::{CtxResultExt, stack_error};
+
+#[stack_error(derive, context_selectors)]
+#[deprecated(note = "legacy enum")]
+enum Error {
+    Read {
+        #[error(std_err)]
+        source: std::io::Error,
+    },
+}
+
+#[allow(deprecated)]
+type ErrorType = Error;
+let _: Result<(), ErrorType> = Err(std::io::Error::other("old")).ctx(ReadContext);
+```
+
+Unknown enum-level options are still rejected when enabling context selectors.
+
+```compile_fail
+use n0_error::StackError;
+
+#[derive(StackError)]
+#[error(context_selector)]
+enum Error {
+    Failed { #[error(std_err)] source: std::io::Error },
+}
+```

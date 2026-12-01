@@ -81,6 +81,49 @@ Caused by:
     wanted 23 but got 13 (examples/basic.rs:48:13)
 ```
 
+## Typed context selectors
+
+For library APIs that should return a concrete error instead of converting to `AnyError`, opt in to
+`context_selectors`. Each named enum variant with a source field gets a selector named
+`<Variant>Context`; its public fields are the variant's non-source, non-meta fields.
+
+```rust
+use std::{fs, path::{Path, PathBuf}};
+use n0_error::{stack_error, CtxResultExt};
+
+#[stack_error(derive, add_meta, context_selectors)]
+enum ConfigError {
+    #[error("failed to read configuration {path:?}")]
+    Read {
+        path: PathBuf,
+        #[error(std_err)]
+        source: std::io::Error,
+    },
+}
+
+fn read_config(path: &Path) -> Result<String, ConfigError> {
+    fs::read_to_string(path).ctx(ReadContext { path: path.to_owned() })
+}
+```
+
+`ctx` eagerly evaluates its selector argument, then constructs the typed error only on `Err`. Use
+`with_ctx(|| selector)` when building the context is expensive or has side effects; its closure is
+called exactly once on `Err` and not called on success. Both methods capture fresh outer `Meta` at
+the call site when the enum has metadata, and keep the original source directly in the new error,
+preserving any `StackError` chain and its metadata without an intermediate `AnyError`.
+
+Enable the option either in `#[stack_error(...)]` or on the derive as `#[error(context_selectors)]`.
+Only named variants with a recognized source field receive selectors; source-less and tuple variants
+are intentionally ignored. Standard-library sources must still be marked with `#[error(std_err)]`
+(or selected through `std_sources`); other sources default to `StackError`. This option does not
+create `From` implementations, so duplicate source types remain independently selectable without
+`from_sources`.
+
+Selectors are generated in the enum's module and share its visibility. Since their names are based
+on variant names, enums with overlapping variant names should live in separate modules. Selector
+context field types are inferred from the supplied values, so generic enum parameters do not need to
+appear in selector names or fields; no conversions are applied to context values.
+
 ### Details
 
 - All errors using the macro implement the `StackError` trait, which exposes call-site metadata for

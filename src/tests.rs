@@ -2,8 +2,8 @@ use std::io;
 
 use self::util::wait_sequential;
 use crate::{
-    AnyError, Result, StackError, StackErrorExt, StackResultExt, StdResultExt, anyerr, e,
-    ensure_any, meta, set_backtrace_enabled, stack_error,
+    AnyError, CtxResultExt, ErrorRef, Result, StackError, StackErrorExt, StackResultExt,
+    StdResultExt, anyerr, e, ensure_any, meta, set_backtrace_enabled, stack_error,
 };
 mod util;
 
@@ -707,4 +707,259 @@ fn test_allow_deprecated() {
 
     assert_eq!(ItemAllowance::Failure.to_string(), "old");
     assert_eq!(VariantAllowance::Failure.to_string(), "old");
+}
+
+#[test]
+fn test_typed_context_selectors() {
+    let _guard = wait_sequential();
+    set_backtrace_enabled(true);
+
+    #[stack_error(derive, add_meta, context_selectors)]
+    enum InnerError {
+        Failed {
+            #[error(std_err)]
+            source: io::Error,
+        },
+    }
+
+    #[stack_error(derive, add_meta, context_selectors)]
+    enum LoadError {
+        Load {
+            path: String,
+            #[error(source)]
+            cause: InnerError,
+        },
+        Disk {
+            device: usize,
+            #[error(std_err)]
+            source: io::Error,
+        },
+        NoContext {
+            #[error(std_err)]
+            source: io::Error,
+        },
+        Plain,
+        Tuple(#[error(std_err)] io::Error),
+    }
+
+    let expected_inner_line = line!() + 3;
+    let inner = InnerError::Failed {
+        source: io::Error::other("inner source"),
+        meta: crate::Meta::new(),
+    };
+    let expected_call_line = line!() + 2;
+    let error: LoadError = Err::<(), _>(inner)
+        .ctx(LoadContext {
+            path: "settings.toml".to_owned(),
+        })
+        .unwrap_err();
+    let LoadError::Load { path, .. } = &error else {
+        panic!("wrong typed context")
+    };
+    assert_eq!(path, "settings.toml");
+    let location = StackError::meta(&error)
+        .unwrap()
+        .location()
+        .unwrap()
+        .to_string();
+    assert!(location.contains(&format!("tests.rs:{expected_call_line}:")));
+    let Some(ErrorRef::Stack(inner)) = StackError::source(&error) else {
+        panic!("typed context did not preserve the stack source")
+    };
+    let inner_location = StackError::meta(inner)
+        .unwrap()
+        .location()
+        .unwrap()
+        .to_string();
+    assert!(inner_location.contains(&format!("tests.rs:{expected_inner_line}:")));
+
+    let disk: LoadError = Err::<(), _>(io::Error::other("disk"))
+        .ctx(DiskContext { device: 5 })
+        .unwrap_err();
+    assert!(matches!(disk, LoadError::Disk { device: 5, .. }));
+
+    let eager_success: Result<&str, LoadError> =
+        Ok::<_, io::Error>("unchanged").ctx(DiskContext { device: 99 });
+    assert_eq!(eager_success.unwrap(), "unchanged");
+
+    let no_context: LoadError = Err::<(), _>(io::Error::other("no context"))
+        .ctx(NoContextContext)
+        .unwrap_err();
+    assert!(matches!(no_context, LoadError::NoContext { .. }));
+
+    let mut calls = 0;
+    let success: Result<&str, io::Error> = Ok("with_ctx unchanged");
+    let success: Result<&str, LoadError> = success.with_ctx(|| {
+        calls += 1;
+        DiskContext { device: 9 }
+    });
+    assert_eq!(success.unwrap(), "with_ctx unchanged");
+    assert_eq!(calls, 0);
+
+    let expected_lazy_line = line!() + 2;
+    let lazy_error: LoadError = Err::<(), _>(io::Error::other("lazy"))
+        .with_ctx(|| {
+            calls += 1;
+            DiskContext { device: 10 }
+        })
+        .unwrap_err();
+    assert_eq!(calls, 1);
+    let lazy_location = StackError::meta(&lazy_error)
+        .unwrap()
+        .location()
+        .unwrap()
+        .to_string();
+    assert!(lazy_location.contains(&format!("tests.rs:{expected_lazy_line}:")));
+
+    #[derive(StackError)]
+    #[error(context_selectors)]
+    #[allow(dead_code)]
+    enum GenericError<E: Clone + std::fmt::Debug + std::fmt::Display + Send + Sync + 'static> {
+        GenericWrap {
+            #[error(std_err)]
+            source: io::Error,
+        },
+        Other(E),
+    }
+    let generic: Result<(), GenericError<u32>> =
+        Err(io::Error::other("generic")).ctx(GenericWrapContext);
+    assert!(matches!(
+        generic.unwrap_err(),
+        GenericError::GenericWrap { .. }
+    ));
+
+    #[derive(Debug)]
+    struct RequestTag(&'static str);
+
+    #[derive(StackError)]
+    #[error(context_selectors)]
+    enum GenericContextError<'a, Source, Context>
+    where
+        'a: 'static,
+        Source: StackError + 'static,
+        Context: std::fmt::Debug + Send + Sync + 'static,
+    {
+        Wrap {
+            label: &'a str,
+            detail: Context,
+            #[error(stack_err)]
+            source: Source,
+            #[error(meta)]
+            meta: crate::Meta,
+        },
+    }
+
+    let generic_source = InnerError::Failed {
+        source: io::Error::other("generic source"),
+        meta: crate::Meta::new(),
+    };
+    let generic: GenericContextError<'static, InnerError, RequestTag> =
+        Err::<(), _>(generic_source)
+            .ctx(WrapContext {
+                label: "generic context",
+                detail: RequestTag("not default"),
+            })
+            .unwrap_err();
+    let GenericContextError::Wrap { label, detail, .. } = generic;
+    assert_eq!(label, "generic context");
+    assert_eq!(detail.0, "not default");
+
+    let generic_success: Result<_, GenericContextError<'static, InnerError, RequestTag>> =
+        Ok::<_, InnerError>("generic success").ctx(WrapContext {
+            label: "unused on success",
+            detail: RequestTag("still not default"),
+        });
+    assert_eq!(generic_success.unwrap(), "generic success");
+
+    #[derive(StackError)]
+    #[error(context_selectors)]
+    enum NoMeta {
+        MetadataWrap {
+            detail: u8,
+            #[error(std_err)]
+            source: io::Error,
+        },
+    }
+    let no_meta: NoMeta = Err::<(), _>(io::Error::other("no meta"))
+        .ctx(MetadataWrapContext { detail: 7 })
+        .unwrap_err();
+    assert!(StackError::meta(&no_meta).is_none());
+
+    set_backtrace_enabled(false);
+}
+
+pub(crate) mod selector_visibility {
+    #[derive(crate::StackError)]
+    #[error(context_selectors)]
+    pub enum PublicError {
+        Read {
+            request: usize,
+            #[error(std_err)]
+            source: std::io::Error,
+            #[error(meta)]
+            meta: crate::Meta,
+        },
+    }
+}
+
+mod selector_visibility_user {
+    use crate::CtxResultExt;
+
+    pub(super) fn create() -> Result<(), super::selector_visibility::PublicError> {
+        Err(std::io::Error::other("public selector"))
+            .ctx(super::selector_visibility::ReadContext { request: 12 })
+    }
+}
+
+#[test]
+fn test_context_selector_visibility() {
+    let error = selector_visibility_user::create().unwrap_err();
+    assert!(matches!(
+        error,
+        selector_visibility::PublicError::Read { request: 12, .. }
+    ));
+}
+
+#[test]
+fn test_context_selector_metadata_disabled() {
+    let _guard = wait_sequential();
+    set_backtrace_enabled(false);
+
+    #[stack_error(derive, add_meta, context_selectors)]
+    enum QuietError {
+        Wrap {
+            #[error(std_err)]
+            source: io::Error,
+        },
+    }
+
+    let error: QuietError = Err::<(), _>(io::Error::other("quiet"))
+        .ctx(WrapContext)
+        .unwrap_err();
+    let meta = StackError::meta(&error).unwrap();
+    assert!(meta.location().is_none());
+}
+
+#[test]
+#[deny(deprecated)]
+fn test_deprecated_context_selector() {
+    #[stack_error(derive, context_selectors)]
+    #[deprecated(note = "deprecated enum message")]
+    enum OldConfigError {
+        #[deprecated(note = "deprecated variant message")]
+        Read {
+            #[error(std_err)]
+            source: io::Error,
+        },
+    }
+
+    #[allow(deprecated)]
+    fn use_selector() -> bool {
+        let error: OldConfigError = Err::<(), _>(io::Error::other("old"))
+            .ctx(ReadContext)
+            .unwrap_err();
+        matches!(error, OldConfigError::Read { .. })
+    }
+
+    assert!(use_selector());
 }
